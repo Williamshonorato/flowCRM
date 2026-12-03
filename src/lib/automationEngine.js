@@ -489,10 +489,10 @@ async function humanOrBotBusy(tenantId, flow, contactId) {
       since = last.finishedAt // mensagens do próprio bot são gravadas antes do finishedAt — não contam
     }
   }
-  // Mensagem da equipe (enviada pelo FlowCRM) dentro do prazo = atendimento humano em andamento.
+  // Mensagem da equipe (enviada pelo FlowCRM ou direto no celular) dentro do prazo = atendimento humano em andamento.
   // Vale também quando o atendente puxou a conversa com alguém que nunca passou pelo bot.
   const human = await prisma.message.findFirst({
-    where: { tenantId, contactId, direction: 'out', from: 'me', createdAt: { gt: since } },
+    where: { tenantId, contactId, direction: 'out', from: { in: ['me', 'celular'] }, createdAt: { gt: since } },
     select: { id: true },
   })
   return !!human

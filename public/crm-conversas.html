@@ -543,7 +543,7 @@
   }
 
   function canChange(m) {
-    return m.direction === 'out' && !m.deletedAt && (m.whatsappMessageId || (m.raw && m.raw.key && m.raw.key.id));
+    return m.direction === 'out' && m.from !== 'celular' && !m.deletedAt && (m.whatsappMessageId || (m.raw && m.raw.key && m.raw.key.id));
   }
 
   // Documento: nome original, "Abrir" (PDF/imagem, no navegador) e "Baixar" com o nome certo.
@@ -577,7 +577,7 @@
     const now = Date.now();
     box.innerHTML = messages.map(m => {
       renderedMsgs[m.id] = m;
-      const time = `<div class="msg-time">${fmtTime(m.createdAt)}${m.editedAt && !m.deletedAt ? '<span class="msg-edited">· editada</span>' : ''}</div>`;
+      const time = `<div class="msg-time">${fmtTime(m.createdAt)}${m.editedAt && !m.deletedAt ? '<span class="msg-edited">· editada</span>' : ''}${m.from === 'celular' ? '<span class="msg-edited" title="Enviada pelo celular ou WhatsApp Web">· 📱 celular</span>' : ''}</div>`;
       if (m.deletedAt) {
         return `<div class="msg-row ${m.direction}" data-msg-id="${m.id}"><div class="msg-bubble deleted">🚫 Você apagou esta mensagem${time}</div></div>`;
       }

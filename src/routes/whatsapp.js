@@ -66,13 +66,31 @@ const EXT_BY_MIME = {
   'audio/aac': '.aac', 'audio/wav': '.wav', 'audio/webm': '.webm', 'audio/x-m4a': '.m4a',
   'video/mp4': '.mp4', 'video/webm': '.webm', 'video/3gpp': '.3gp', 'video/quicktime': '.mov',
   'application/pdf': '.pdf',
+  // Daqui pra baixo o app.js sempre força download (fora do SAFE_UPLOAD_EXTS), nunca abre no domínio
+  'application/msword': '.doc', 'application/vnd.openxmlformats-officedocument.wordprocessingml.document': '.docx',
+  'application/vnd.ms-excel': '.xls', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet': '.xlsx',
+  'application/vnd.ms-powerpoint': '.ppt', 'application/vnd.openxmlformats-officedocument.presentationml.presentation': '.pptx',
+  'application/vnd.oasis.opendocument.text': '.odt', 'application/vnd.oasis.opendocument.spreadsheet': '.ods',
+  'application/rtf': '.rtf', 'text/plain': '.txt', 'text/csv': '.csv',
+  'application/zip': '.zip', 'application/x-zip-compressed': '.zip', 'application/vnd.rar': '.rar', 'application/x-rar-compressed': '.rar',
 }
+const KNOWN_EXTS = new Set(Object.values(EXT_BY_MIME))
 // Só extensões conhecidas e inofensivas. O mimetype de mídia RECEBIDA vem do remetente
 // (qualquer pessoa que mande mensagem pro número da empresa) — derivar a extensão dele
 // deixava alguém mandar "text/html" e o app servir um .html no nosso domínio (XSS).
-function extForMime(mime) {
+export function extForMime(mime, name) {
   const base = String(mime || '').split(';')[0].trim().toLowerCase()
-  return EXT_BY_MIME[base] || '.bin'
+  if (EXT_BY_MIME[base]) return EXT_BY_MIME[base]
+  // Alguns aparelhos mandam tudo como octet-stream: aí vale a extensão do nome, se for conhecida
+  const ext = path.extname(String(name || '')).toLowerCase()
+  return KNOWN_EXTS.has(ext) ? ext : '.bin'
+}
+// O multer lê o nome do arquivo como latin1; o navegador manda em UTF-8 ("OFÍCIO" virava "OFÃCIO",
+// inclusive pra quem recebia no WhatsApp). Se não for UTF-8 válido, mantém como veio.
+export function fixFileName(name) {
+  if (!name || /[^\x00-\xff]/.test(name)) return name || null
+  const fixed = Buffer.from(name, 'latin1').toString('utf8')
+  return fixed.includes('\ufffd') ? name : fixed
 }
 function mediaKindForMime(mime) {
   const m = String(mime || '')
@@ -83,10 +101,10 @@ function mediaKindForMime(mime) {
 }
 
 // Grava um Buffer de mídia em disco (por tenant) e devolve a URL servível
-async function saveMedia(tenantId, buffer, mime) {
+async function saveMedia(tenantId, buffer, mime, name) {
   const dir = path.join(WA_UPLOAD_ROOT, tenantId)
   await fs.mkdir(dir, { recursive: true })
-  const filename = randomUUID() + extForMime(mime)
+  const filename = randomUUID() + extForMime(mime, name)
   await fs.writeFile(path.join(dir, filename), buffer)
   if (filename.endsWith('.ogg')) {
     const mp3 = await oggToMp3(path.join(dir, filename))
@@ -781,6 +799,7 @@ router.post('/send-media', requireAuth, upload.single('file'), async (req, res) 
 
   const mime = req.file.mimetype || 'application/octet-stream'
   const kind = mediaKindForMime(mime)
+  const fileName = fixFileName(req.file.originalname)
   const base64 = req.file.buffer.toString('base64')
   const evoAuth = { 'Content-Type': 'application/json', ...(apiKey ? { apikey: apiKey } : {}) }
 
@@ -800,7 +819,7 @@ router.post('/send-media', requireAuth, upload.single('file'), async (req, res) 
           mediatype: kind, // image | video | document
           mimetype: mime,
           media: base64,
-          fileName: req.file.originalname || `arquivo${extForMime(mime)}`,
+          fileName: fileName || `arquivo${extForMime(mime)}`,
           caption: caption || undefined,
         }),
       })
@@ -814,7 +833,7 @@ router.post('/send-media', requireAuth, upload.single('file'), async (req, res) 
   }
 
   let mediaUrl = null
-  try { mediaUrl = await saveMedia(tenantId, req.file.buffer, mime) } catch (err) {
+  try { mediaUrl = await saveMedia(tenantId, req.file.buffer, mime, fileName) } catch (err) {
     console.error('whatsapp send-media: falha ao salvar cópia local (já foi enviado)', err.message)
   }
 
@@ -833,6 +852,7 @@ router.post('/send-media', requireAuth, upload.single('file'), async (req, res) 
         isGroup: target.isGroup,
         mediaType: kind,
         mediaUrl,
+        mediaName: kind === 'document' ? fileName : null,
         whatsappMessageId: evoData?.key?.id || null,
         raw: evoData,
       },
@@ -1049,12 +1069,13 @@ router.post('/webhook/:tenantId', async (req, res) => {
       }
 
       // Mídia (se houver)
-      let mediaType = null, mediaUrl = null
+      let mediaType = null, mediaUrl = null, mediaName = null
       const media = detectIncomingMedia(m)
       if (media) {
         mediaType = media.kind
+        mediaName = media.node.fileName || null
         const buf = await fetchIncomingMediaBuffer(m, evo)
-        if (buf) { try { mediaUrl = await saveMedia(tenant.id, buf, media.mimetype || 'application/octet-stream') } catch {} }
+        if (buf) { try { mediaUrl = await saveMedia(tenant.id, buf, media.mimetype || 'application/octet-stream', mediaName) } catch {} }
       }
 
       // Só pra exibir na conversa: o bot e a extração de nome/e-mail seguem usando `body`, senão
@@ -1081,6 +1102,7 @@ router.post('/webhook/:tenantId', async (req, res) => {
             senderName: pushName,
             mediaType,
             mediaUrl,
+            mediaName,
             whatsappMessageId: whatsappId,
             raw: slimRaw(m),
           },
@@ -1120,6 +1142,7 @@ router.post('/webhook/:tenantId', async (req, res) => {
           isGroup: false,
           mediaType,
           mediaUrl,
+          mediaName,
           whatsappMessageId: whatsappId,
           raw: slimRaw(m),
         },

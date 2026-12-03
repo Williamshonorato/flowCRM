@@ -271,6 +271,7 @@ model Message {
 
   // WhatsApp — mídia
   mediaType String? // image | audio | video | document | sticker | contact
+  mediaName String? // nome original do arquivo (documentos)
   mediaUrl  String? // caminho servível: /app/uploads/whatsapp/<tenant>/<arquivo>
 
   contact Contact? @relation(fields: [contactId], references: [id], onDelete: Cascade)

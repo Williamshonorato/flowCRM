@@ -874,6 +874,21 @@ function getMessageText(message) {
   return ''
 }
 
+// Contato compartilhado (cartão do WhatsApp): vem como vCard, sem texto nenhum — a conversa
+// mostrava um balão vazio. Devolve "Nome\ntelefone" por contato, separados por linha em branco,
+// ou '' se a mensagem não for um contato.
+export function sharedContactText(m) {
+  const msg = m?.message || {}
+  const cards = msg.contactMessage ? [msg.contactMessage] : msg.contactsArrayMessage?.contacts || []
+  return cards.map((c) => {
+    const vcard = String(c?.vcard || '')
+    const name = String(c?.displayName || vcard.match(/^FN[^:\r\n]*:(.+)$/im)?.[1] || 'Contato').replace(/\s+/g, ' ').trim()
+    const phones = new Map()
+    for (const [, tel] of vcard.matchAll(/^(?:[\w-]+\.)?TEL[^:\r\n]*:(.+)$/gim)) phones.set(digits(tel), tel.trim())
+    return [name, ...phones.values()].join('\n')
+  }).join('\n\n')
+}
+
 // Detecta mídia na mensagem recebida e devolve { kind, mimetype, node } ou null
 function detectIncomingMedia(m) {
   const msg = m?.message || {}
@@ -1042,6 +1057,12 @@ router.post('/webhook/:tenantId', async (req, res) => {
         if (buf) { try { mediaUrl = await saveMedia(tenant.id, buf, media.mimetype || 'application/octet-stream') } catch {} }
       }
 
+      // Só pra exibir na conversa: o bot e a extração de nome/e-mail seguem usando `body`, senão
+      // o nome do contato compartilhado viraria resposta de menu ou o nome de quem mandou.
+      const sharedContact = sharedContactText(m)
+      if (sharedContact) mediaType = 'contact'
+      const savedBody = body || sharedContact || (mediaType ? `[${mediaType}]` : '')
+
       // ── GRUPO: não cria contato, guarda a conversa por chatJid ───────────────
       if (group) {
         const chatName = await resolveGroupName(remoteJid, evo)
@@ -1051,7 +1072,7 @@ router.post('/webhook/:tenantId', async (req, res) => {
             tenantId: tenant.id,
             from: senderJid,
             to,
-            body: body || (mediaType ? `[${mediaType}]` : ''),
+            body: savedBody,
             direction: 'in',
             chatJid: remoteJid,
             isGroup: true,
@@ -1093,7 +1114,7 @@ router.post('/webhook/:tenantId', async (req, res) => {
           tenantId: tenant.id,
           from: remoteJid,
           to,
-          body: body || (mediaType ? `[${mediaType}]` : ''),
+          body: savedBody,
           direction: 'in',
           chatJid: remoteJid,
           isGroup: false,

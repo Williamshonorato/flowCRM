@@ -270,7 +270,7 @@ model Message {
   senderName  String?  // em grupo: nome de exibição de quem enviou
 
   // WhatsApp — mídia
-  mediaType String? // image | audio | video | document | sticker
+  mediaType String? // image | audio | video | document | sticker | contact
   mediaUrl  String? // caminho servível: /app/uploads/whatsapp/<tenant>/<arquivo>
 
   contact Contact? @relation(fields: [contactId], references: [id], onDelete: Cascade)

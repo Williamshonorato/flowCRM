@@ -151,6 +151,86 @@
   }
   setInterval(function () { if (!document.hidden) checkWhatsappAlert(); }, 120000);
 
+  // ── Aviso de ligação do WhatsApp, em todas as telas ─────────────────────────
+  // O pedido fica pendurado no servidor até uma ligação começar ou terminar, então o aviso
+  // aparece na hora, mesmo com a aba em segundo plano. Atender, só pelo celular.
+  const dismissedCalls = new Set();
+  const pageTitle = document.title;
+  let ringTimer = null, audioCtx = null;
+  // O navegador só libera som depois de um clique na página
+  document.addEventListener('pointerdown', () => {
+    try { audioCtx = audioCtx || new (window.AudioContext || window.webkitAudioContext)(); audioCtx.resume(); } catch (_) { /* sem som */ }
+  });
+  function ring() {
+    if (!audioCtx || audioCtx.state !== 'running') return;
+    [0, 0.25].forEach((at) => {
+      const osc = audioCtx.createOscillator(), vol = audioCtx.createGain(), t = audioCtx.currentTime + at;
+      osc.frequency.value = at ? 660 : 880;
+      vol.gain.setValueAtTime(0.15, t); vol.gain.exponentialRampToValueAtTime(0.001, t + 0.22);
+      osc.connect(vol).connect(audioCtx.destination); osc.start(t); osc.stop(t + 0.23);
+    });
+  }
+  function renderCalls(calls) {
+    const visible = calls.filter((c) => !dismissedCalls.has(c.id));
+    let box = document.getElementById('fc-calls');
+    if (!visible.length) {
+      if (box) box.remove();
+      clearInterval(ringTimer); ringTimer = null;
+      document.title = pageTitle;
+      return;
+    }
+    if (!box) {
+      box = document.createElement('div');
+      box.id = 'fc-calls';
+      box.setAttribute('role', 'alert');
+      box.style.cssText = 'position:fixed;top:16px;right:16px;z-index:600;display:flex;flex-direction:column;gap:10px;width:320px;max-width:calc(100vw - 32px)';
+      document.body.appendChild(box);
+    }
+    box.textContent = '';
+    visible.forEach((c) => {
+      const card = document.createElement('div');
+      card.style.cssText = 'background:#0f172a;color:#fff;border:2px solid #22c55e;border-radius:14px;padding:14px 16px;box-shadow:0 14px 40px rgba(0,0,0,.35);font-size:13.5px';
+      card.innerHTML = '<div style="font-weight:800;color:#4ade80"></div><div style="font-size:17px;font-weight:800;margin:4px 0 2px;overflow-wrap:anywhere"></div><div style="opacity:.75">Atenda pelo celular.</div><div style="display:flex;gap:8px;margin-top:12px"></div>';
+      const [kind, who, , btns] = card.children;
+      kind.textContent = (c.isVideo ? '📹' : '📞') + ' Você está recebendo uma ligação' + (c.isVideo ? ' de vídeo' : '');
+      who.textContent = c.isGroup ? 'Ligação em grupo' : c.name || (c.phone ? '+' + c.phone : 'WhatsApp');
+      const css = 'flex:1;text-align:center;padding:8px 10px;border-radius:8px;border:none;font:inherit;font-size:12.5px;font-weight:700;cursor:pointer;text-decoration:none;';
+      if (c.contactId) {
+        const open = document.createElement('a');
+        open.href = 'crm-conversas?contato=' + encodeURIComponent(c.contactId);
+        open.textContent = 'Abrir conversa';
+        open.style.cssText = css + 'background:#22c55e;color:#052e16';
+        btns.appendChild(open);
+      }
+      const close = document.createElement('button');
+      close.textContent = 'Fechar aviso';
+      close.style.cssText = css + 'background:rgba(255,255,255,.14);color:#fff';
+      close.onclick = () => { dismissedCalls.add(c.id); renderCalls(calls); };
+      btns.appendChild(close);
+      box.appendChild(card);
+    });
+    document.title = '📞 Recebendo ligação';
+    if (!ringTimer) { ring(); ringTimer = setInterval(ring, 2000); }
+  }
+  async function watchCalls() {
+    let key = '';
+    for (;;) {
+      const token = typeof getToken === 'function' && getToken();
+      if (!token) return;
+      try {
+        const r = await fetch('/whatsapp/calls?key=' + encodeURIComponent(key), { headers: { Authorization: 'Bearer ' + token }, cache: 'no-store' });
+        if ([401, 402, 403].includes(r.status)) return; // sessão encerrada: o resto da tela já trata
+        if (!r.ok) throw new Error(r.status);
+        const d = await r.json();
+        if (d.key !== key) { key = d.key; renderCalls(d.calls); }
+      } catch (_) {
+        if (key) { key = ''; renderCalls([]); } // sem servidor não dá pra saber se ainda toca
+        await new Promise((ok) => setTimeout(ok, 5000));
+      }
+    }
+  }
+  watchCalls();
+
   // Atualiza o badge de tarefas ("3" vermelho no menu). Chamado pelas páginas que
   // sabem a contagem real (dashboard, tarefas). Sem contagem, fica escondido.
   window.setTasksBadge = function (count) {

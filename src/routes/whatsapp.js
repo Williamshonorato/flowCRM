@@ -200,6 +200,7 @@ async function detectStall(tenantId) {
 }
 // Conectado mas sem mensagens chegando = o WhatsApp não está avisando o FlowCRM (webhook apagado,
 // desligado ou com endereço velho). Confere e corrige sozinho, no máx. a cada 10 min por empresa.
+const WEBHOOK_EVENTS = ['MESSAGES_UPSERT', 'CALL']
 const lastWebhookCheck = new Map()
 let knownPublicBase = '' // endereço público visto numa requisição real (fallback sem APP_PUBLIC_URL)
 async function ensureWebhook(evo, tenantId) {
@@ -213,9 +214,9 @@ async function ensureWebhook(evo, tenantId) {
     const w = d?.webhook || d || {}
     const url = typeof w.url === 'string' ? w.url : null
     const events = Array.isArray(w.events) ? w.events.map(e => String(e).toUpperCase().replace(/\./g, '_')) : null
-    const ok = url && url.includes(`/whatsapp/webhook/${tenantId}`) && w.enabled !== false && (!events || !events.length || events.includes('MESSAGES_UPSERT'))
+    const ok = url && url.includes(`/whatsapp/webhook/${tenantId}`) && w.enabled !== false && (!events || !events.length || WEBHOOK_EVENTS.every(e => events.includes(e)))
     if (ok) return
-    const cfg = { enabled: true, url: `${base}/whatsapp/webhook/${tenantId}?token=${webhookTokenFor(tenantId)}`, byEvents: false, base64: true, events: ['MESSAGES_UPSERT'] }
+    const cfg = { enabled: true, url: `${base}/whatsapp/webhook/${tenantId}?token=${webhookTokenFor(tenantId)}`, byEvents: false, base64: true, events: WEBHOOK_EVENTS }
     const set = await fetch(`${evo.apiUrl}/webhook/set/${evo.instance}`, { method: 'POST', headers: { apikey: evo.apiKey, 'Content-Type': 'application/json' }, body: JSON.stringify({ webhook: cfg }), signal: AbortSignal.timeout(8000) })
     console.warn(`whatsapp: webhook estava ${url ? 'errado/desligado' : 'ausente'} — recadastrado (${set.ok ? 'ok' : 'falhou ' + set.status}) — tenant ${tenantId}`)
   } catch (err) { console.error('whatsapp ensureWebhook falhou', err.message) }
@@ -367,7 +368,7 @@ router.get('/conversations', requireAuth, async (req, res) => {
     type: 'direct',
     contactId: c.id,
     chatJid: c.messages[0]?.chatJid || (c.phone ? `${digits(c.phone)}@s.whatsapp.net` : null),
-    name: c.name,
+    name: c.name || c.phone,
     phone: c.phone,
     isGroup: false,
     lastMessage: c.messages[0] || null,
@@ -424,7 +425,7 @@ router.get('/conversations/:contactId/messages', requireAuth, async (req, res) =
 
   res.json({
     type: 'direct',
-    contact: { id: contact.id, name: contact.name, phone: contact.phone, botPaused: contact.botPaused },
+    contact: { id: contact.id, name: contact.name || contact.phone, phone: contact.phone, botPaused: contact.botPaused },
     messages,
   })
 })
@@ -478,7 +479,7 @@ router.post('/connect', requireAuth, async (req, res) => {
   // vimos esse exato bug antes com o redirect do Google OAuth). Precisa ser a URL
   // pública de verdade, que o container alcança pela internet.
   const webhookUrl = `${webhookBaseUrl(req)}/whatsapp/webhook/${tenantId}?token=${webhookTokenFor(tenantId)}`
-  const webhookCfg = { url: webhookUrl, byEvents: false, base64: true, events: ['MESSAGES_UPSERT'] }
+  const webhookCfg = { url: webhookUrl, byEvents: false, base64: true, events: WEBHOOK_EVENTS }
 
   // Tenta criar a instância — se já existir, a Evolution retorna erro, que a gente
   // ignora de propósito: o /instance/connect logo abaixo funciona igual pra uma
@@ -1003,6 +1004,131 @@ async function resolveGroupName(jid, evo) {
   return name
 }
 
+// Mensagem que a equipe mandou direto pelo celular (ou WhatsApp Web).
+async function saveOwnPhoneMessage(tenantId, m, evo, ownJid) {
+  const remoteJid = m.key?.remoteJid || ''
+  const whatsappId = m.key?.id
+  const group = isGroupJid(remoteJid)
+  if (!whatsappId || (!group && !remoteJid.endsWith('@s.whatsapp.net'))) return false // status, canais, LID sem telefone
+  const phone = digits(remoteJid.split('@')[0].split(':')[0])
+  if (!group && phone === digits(String(ownJid || '').split('@')[0].split(':')[0])) return false // conversa consigo mesmo
+
+  const sharedContact = sharedContactText(m)
+  const media = detectIncomingMedia(m)
+  const body = getMessageText(m) || sharedContact || (media ? `[${media.kind}]` : '')
+  if (!body) return false // reação, edição etc.
+
+  const receivedAt = Date.now()
+  const sentAt = Number(m.messageTimestamp) * 1000
+  const createdAt = new Date(sentAt && Math.abs(receivedAt - sentAt) > 60000 ? sentAt : receivedAt)
+  // Se por acaso for o eco de um envio do próprio FlowCRM, dá tempo dele gravar o registro antes
+  await new Promise(r => setTimeout(r, 3000))
+  if (await prisma.message.findFirst({ where: { tenantId, whatsappMessageId: whatsappId }, select: { id: true } })) return false
+
+  let mediaUrl = null
+  const mediaName = media?.node.fileName || null
+  if (media) {
+    const buf = await fetchIncomingMediaBuffer(m, evo)
+    if (buf) { try { mediaUrl = await saveMedia(tenantId, buf, media.mimetype || 'application/octet-stream', mediaName) } catch {} }
+  }
+  let contact = null
+  if (!group) {
+    // pushName aqui é o nome da PRÓPRIA empresa: contato novo fica sem nome até a pessoa responder
+    contact = await findContactByPhone(tenantId, phone) || await prisma.contact.create({ data: { tenantId, name: '', phone } })
+  }
+  await prisma.message.create({
+    data: {
+      contactId: contact?.id || null,
+      tenantId,
+      from: 'celular',
+      to: phone,
+      body,
+      direction: 'out',
+      chatJid: remoteJid,
+      isGroup: group,
+      chatName: group ? await resolveGroupName(remoteJid, evo) : null,
+      mediaType: sharedContact ? 'contact' : media?.kind || null,
+      mediaUrl,
+      mediaName,
+      whatsappMessageId: whatsappId,
+      raw: slimRaw(m),
+      createdAt,
+    },
+  })
+  return true
+}
+
+// ── LIGAÇÕES ─────────────────────────────────────────────────────────────────
+// Ligações tocando agora, só em memória (duram segundos): tenantId -> Map(callId -> dados).
+// As telas ficam com um GET /whatsapp/calls pendurado, que responde na hora em que algo muda.
+const CALL_MAX_MS = 60000
+const activeCalls = new Map()
+const callWaiters = new Map()
+const callsOf = (tenantId) => [...(activeCalls.get(tenantId)?.values() || [])]
+const callsKey = (calls) => calls.map(c => `${c.id}:${c.resolved ? 1 : 0}`).join(',')
+function notifyCalls(tenantId) {
+  const waiters = callWaiters.get(tenantId)
+  callWaiters.delete(tenantId)
+  waiters?.forEach(fn => fn())
+}
+function endCall(tenantId, id) {
+  const calls = activeCalls.get(tenantId)
+  if (!calls?.delete(id)) return
+  if (!calls.size) activeCalls.delete(tenantId)
+  notifyCalls(tenantId)
+}
+
+// A ligação costuma vir com o código interno do WhatsApp (LID) no lugar do telefone; as
+// mensagens já trocadas com a pessoa, guardadas na Evolution, têm os dois.
+async function phoneFromCall(data, evo) {
+  const jids = [data.from, data.chatId].filter(Boolean).map(j => String(j).replace(/:\d+@/, '@'))
+  const pn = jids.find(j => j.endsWith('@s.whatsapp.net'))
+  if (pn) return digits(pn)
+  const lid = jids.find(j => j.endsWith('@lid'))
+  if (!lid || !evo?.apiUrl) return null
+  const r = await fetch(`${evo.apiUrl}/chat/findMessages/${evo.instance}`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', ...(evo.apiKey ? { apikey: evo.apiKey } : {}) },
+    body: JSON.stringify({ where: { key: { remoteJid: lid } }, page: 1, offset: 1 }),
+    signal: AbortSignal.timeout(5000),
+  })
+  const d = await r.json().catch(() => null)
+  const alt = d?.messages?.records?.[0]?.key?.remoteJidAlt
+  return alt?.endsWith('@s.whatsapp.net') ? digits(alt) : null
+}
+
+async function handleCallEvent(tenantId, data, evo) {
+  if (!data?.id) return
+  if (['accept', 'reject', 'timeout', 'terminate'].includes(data.status)) return endCall(tenantId, data.id)
+  if (data.status !== 'offer' || data.offline) return
+  if (data.date && Date.now() - new Date(data.date).getTime() > CALL_MAX_MS) return // atrasada: já parou de tocar
+  if (activeCalls.get(tenantId)?.has(data.id)) return
+  const call = { id: data.id, name: null, phone: null, contactId: null, isVideo: !!data.isVideo, isGroup: !!data.isGroup, resolved: false }
+  if (!activeCalls.has(tenantId)) activeCalls.set(tenantId, new Map())
+  activeCalls.get(tenantId).set(call.id, call)
+  setTimeout(() => endCall(tenantId, call.id), CALL_MAX_MS).unref()
+  notifyCalls(tenantId) // avisa já; o nome chega em seguida
+  const phone = await phoneFromCall(data, evo).catch(() => null)
+  if (!phone) return
+  const contact = await findContactByPhone(tenantId, phone)
+  Object.assign(call, { phone, name: contact?.name || null, contactId: contact?.id || null, resolved: true })
+  notifyCalls(tenantId)
+}
+
+// GET /whatsapp/calls?key=... — responde quando a lista de ligações difere da que a tela já
+// conhece (key), ou em 20s sem novidade.
+router.get('/calls', requireAuth, async (req, res) => {
+  const { tenantId } = req.user
+  const known = String(req.query.key || '')
+  const reply = () => { const calls = callsOf(tenantId); res.json({ key: callsKey(calls), calls }) }
+  if (callsKey(callsOf(tenantId)) !== known) return reply()
+  if (!callWaiters.has(tenantId)) callWaiters.set(tenantId, new Set())
+  const done = () => { clearTimeout(timer); reply() }
+  const timer = setTimeout(() => { callWaiters.get(tenantId)?.delete(done); reply() }, 20000)
+  callWaiters.get(tenantId).add(done)
+  res.on('close', () => { clearTimeout(timer); callWaiters.get(tenantId)?.delete(done) })
+})
+
 // Webhook para receber mensagens do WhatsApp — uma URL por empresa.
 router.post('/webhook/:tenantId', async (req, res) => {
   const tenant = await prisma.tenant.findUnique({ where: { id: req.params.tenantId } })
@@ -1027,6 +1153,11 @@ router.post('/webhook/:tenantId', async (req, res) => {
   }
 
   const eventType = req.body?.event
+  if (eventType === 'call') {
+    res.json({ ok: true })
+    handleCallEvent(tenant.id, req.body.data, evoConfigFrom(integration, tenant.id)).catch(err => console.error('whatsapp: falha ao tratar ligação', err.message))
+    return
+  }
   if (eventType && eventType !== 'messages.upsert') {
     return res.json({ ok: true, ignored: eventType })
   }
@@ -1046,8 +1177,12 @@ router.post('/webhook/:tenantId', async (req, res) => {
     let processed = 0
 
     for (const m of messages) {
-      // Ignora o eco das mensagens enviadas pela própria empresa
-      if (m.key?.fromMe) continue
+      // Escrita pela própria empresa fora do FlowCRM (celular / WhatsApp Web): só registra na
+      // conversa — não passa pelo bot nem pelas palavras-chave.
+      if (m.key?.fromMe) {
+        if (await saveOwnPhoneMessage(tenant.id, m, evo, req.body?.sender)) processed += 1
+        continue
+      }
       lastInboundSeen.set(tenant.id, Date.now()) // prova de vida: o WhatsApp está entregando
 
       const remoteJid = m.from || m.key?.remoteJid || m.chatId || ''

@@ -119,6 +119,10 @@
     .msg-media img{max-width:240px;border-radius:10px;display:block;cursor:pointer}
     .msg-media audio{max-width:240px;display:block}
     .msg-media .msg-audio-dl{display:inline-block;margin-top:4px;font-size:11px;font-weight:600;opacity:.75;text-decoration:none}
+    .msg-contact{min-width:200px;padding:2px 0 6px}
+    .msg-contact-name{font-weight:700;margin-bottom:4px}
+    .msg-contact-tel{display:flex;align-items:center;justify-content:space-between;gap:12px;font-size:13px;margin-top:4px}
+    .msg-contact-tel button{padding:4px 10px;border:1.5px solid var(--border);border-radius:7px;background:#fff;color:var(--text);font-size:11.5px;font-weight:700;cursor:pointer}
     .msg-media a{color:inherit;font-weight:700;text-decoration:underline}
     .msg-media{margin-bottom:4px}
     /* Editar / apagar mensagem enviada: botões aparecem ao passar o mouse (no celular ficam sempre visíveis) */
@@ -539,6 +543,20 @@
     return m.direction === 'out' && !m.deletedAt && (m.whatsappMessageId || (m.raw && m.raw.key && m.raw.key.id));
   }
 
+  // Contato recebido: o servidor manda "Nome\ntelefone", um bloco por contato.
+  function sharedContactHtml(body) {
+    return String(body || '').split('\n\n').map(block => {
+      const [name, ...phones] = block.split('\n');
+      return `<div class="msg-contact"><div class="msg-contact-name">👤 ${escapeHtml(name)}</div>${phones.map(t =>
+        `<div class="msg-contact-tel"><span>${escapeHtml(t)}</span><button data-phone="${escapeHtml(t)}" onclick="copySharedPhone(this)">Copiar</button></div>`).join('') || '<div class="msg-contact-tel">Sem telefone</div>'}</div>`;
+    }).join('');
+  }
+  async function copySharedPhone(btn) {
+    try { await navigator.clipboard.writeText(btn.dataset.phone); btn.textContent = 'Copiado ✓'; }
+    catch (_) { btn.textContent = 'Selecione e copie'; }
+    setTimeout(() => { btn.textContent = 'Copiar'; }, 2000);
+  }
+
   function renderMessages(messages, isGroup) {
     const box = document.getElementById('threadMessages');
     if (!box) return;
@@ -556,8 +574,9 @@
       else if (m.mediaUrl && m.mediaType === 'audio') inner += `<div class="msg-media"><audio controls preload="metadata" src="${escapeHtml(m.mediaUrl)}"></audio><a class="msg-audio-dl" href="${escapeHtml(m.mediaUrl)}" download>⬇️ Baixar áudio</a></div>`;
       else if (m.mediaUrl && m.mediaType === 'video') inner += `<div class="msg-media"><video controls src="${escapeHtml(m.mediaUrl)}" style="max-width:240px;border-radius:10px"></video></div>`;
       else if (m.mediaUrl) inner += `<div class="msg-media"><a href="${escapeHtml(m.mediaUrl)}" target="_blank" rel="noopener">📄 Abrir arquivo</a></div>`;
-      const showCaption = m.body && !(m.mediaType && /^\[.+\]$/.test(m.body));
-      if (showCaption || !m.mediaUrl) inner += escapeHtml(m.body);
+      else if (m.mediaType === 'contact') inner += sharedContactHtml(m.body);
+      const showCaption = m.mediaType !== 'contact' && m.body && !(m.mediaType && /^\[.+\]$/.test(m.body));
+      if (showCaption || (!m.mediaUrl && m.mediaType !== 'contact')) inner += escapeHtml(m.body);
       const sender = (isGroup && m.direction === 'in') ? `<div class="msg-sender">${escapeHtml(m.senderName || m.senderPhone || '')}</div>` : '';
       let actions = '';
       if (canChange(m)) {

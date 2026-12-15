@@ -491,11 +491,32 @@ async function humanOrBotBusy(tenantId, flow, contactId) {
   }
   // Mensagem da equipe (enviada pelo FlowCRM ou direto no celular) dentro do prazo = atendimento humano em andamento.
   // Vale também quando o atendente puxou a conversa com alguém que nunca passou pelo bot.
-  const human = await prisma.message.findFirst({
+  const human = await prisma.message.findMany({
     where: { tenantId, contactId, direction: 'out', from: { in: ['me', 'celular'] }, createdAt: { gt: since } },
+    select: { from: true, createdAt: true },
+    orderBy: { createdAt: 'desc' },
+    take: 20,
+  })
+  for (const m of human) {
+    if (m.from !== 'celular') return true
+    if (!(await isInstantAutoReply(tenantId, contactId, m.createdAt))) return true
+  }
+  return false
+}
+
+// Mensagem do celular que saiu colada numa mensagem do cliente (segundos antes/depois) é a resposta
+// automática do WhatsApp Business (saudação/ausência) — não é gente atendendo, então não cala o bot.
+// Antes/depois porque o FlowCRM espera ~3s pra gravar mensagens do celular (anti-duplicata).
+const AUTO_REPLY_WINDOW_MS = 15 * 1000
+async function isInstantAutoReply(tenantId, contactId, at) {
+  const near = await prisma.message.findFirst({
+    where: {
+      tenantId, contactId, direction: 'in',
+      createdAt: { gte: new Date(at.getTime() - AUTO_REPLY_WINDOW_MS), lte: new Date(at.getTime() + AUTO_REPLY_WINDOW_MS) },
+    },
     select: { id: true },
   })
-  return !!human
+  return !!near
 }
 
 // Dispara todos os fluxos ativos de um tenant que casam com o gatilho informado.

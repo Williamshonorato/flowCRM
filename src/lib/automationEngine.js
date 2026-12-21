@@ -71,6 +71,15 @@ function findStepById(steps, id) {
 
 function parent0(flowSteps, menuStep) { return !!findParentMenu(flowSteps, menuStep.id) }
 
+// Aviso temporário (recesso, feriado): config.away = { message, from, until } com datas ISO.
+// Fora do prazo devolve '' e a mensagem normal do passo volta sozinha.
+export function activeAwayMessage(config, now = Date.now()) {
+  const away = config?.away
+  const from = Date.parse(away?.from), until = Date.parse(away?.until)
+  if (!(now >= from && now < until)) return ''
+  return String(away.message || '').trim()
+}
+
 // Executa um passo do fluxo. Cada tipo sabe seu próprio formato de "config" —
 // isso é o que permite passos e opções ilimitados sem mexer no schema.
 async function executeStep(step, ctx) {
@@ -88,7 +97,8 @@ async function executeStep(step, ctx) {
       if (!contact) return { skipped: 'sem contato' }
       const dueDays = Number(step.config?.dueInDays) || 0
       // Mensagem opcional pra pessoa ("Aguarde, um atendente já vai falar com você") antes da tarefa.
-      const notice = String(step.config?.message || '').trim()
+      // Com aviso de recesso configurado e dentro do prazo, ele entra no lugar dela (a tarefa é criada igual).
+      const notice = activeAwayMessage(step.config) || String(step.config?.message || '').trim()
       if (notice) await sendWhatsappText(tenantId, contact, notice).catch(() => {})
       await prisma.task.create({
         data: {
